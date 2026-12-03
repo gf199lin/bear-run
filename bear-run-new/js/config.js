@@ -502,6 +502,13 @@
       // 拉到 180 会吞掉一帧连续动作，现场反馈"不灵敏"就是它造成的。
       laneCooldownMs: 120,
 
+      // ---- 左右判据（2026-12-03）----
+      // 'thr' = 现在的瞬时角度 + 阈值/迟滞（默认，项目已验收）
+      // 'ml'  = 雷达桥接器并行算出的 ML 车道（12 维特征 + 16 隐单元，纯 numpy）
+      // 游戏里点右上角「判据」或按 M 键随时切，不用重启任何进程。
+      // 切换后第一帧直接对齐到 ML 车道，不会因为状态差而补发一次假换道。
+      laneMode: 'thr',
+
       jumpThreshold: 0.5,
       crouchThreshold: 0.5,
       minConfidence: 0.3,
@@ -617,7 +624,9 @@
     STORAGE_KEY_RADAR_URL: 'bear-run:radar:url',
     // 双雷达：第二路（上下）地址 + 是否启用。由联调台写入，?radar2= 也会写。
     STORAGE_KEY_RADAR_URL_UD: 'bear-run:radar:url2',
-    STORAGE_KEY_RADAR_DUAL: 'bear-run:radar:dual'
+    STORAGE_KEY_RADAR_DUAL: 'bear-run:radar:dual',
+    // 左右判据：'thr'（阈值）/ 'ml'（机器学习）。重启页面后保留上次选择。
+    STORAGE_KEY_LANE_MODE: 'bear-run:radar:lane-mode'
   };
 
 })(window);

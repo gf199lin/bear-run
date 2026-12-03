@@ -26,6 +26,8 @@
         jump: $('dbg-jump'),
         crouch: $('dbg-crouch'),
         lane: $('dbg-lane'),
+        mlmode: $('dbg-mlmode'),
+        ml: $('dbg-ml'),
         events: $('dbg-events'),
         speed: $('dbg-speed'),
         count: $('dbg-count')
@@ -83,6 +85,28 @@
       }
 
       f.lane.textContent = (info.lane === null || info.lane === undefined) ? '-' : ('L' + info.lane);
+      // 左右判据 + ML 旁路输出：切换后想确认"到底走的是哪一路"就看这两行。
+      var mode = (RR.CFG && RR.CFG.RADAR && RR.CFG.RADAR.laneMode === 'ml') ? 'ML' : '阈值';
+      if (f.mlmode) f.mlmode.textContent = mode;
+      if (f.ml) {
+        var ml = null;
+        if (fr) {
+          ml = (fr.lr && fr.lr.raw && fr.lr.raw.ml)
+            || (fr.raw && fr.raw.ml)
+            || null;
+        }
+        if (!ml) {
+          f.ml.textContent = '-';
+        } else if (ml.valid === null || ml.valid === undefined) {
+          f.ml.textContent = (ml.samples || 0) >= 40 ? '本帧无证据' : ('热身 ' + (ml.samples || 0) + '/40');
+        } else if (!ml.valid) {
+          f.ml.textContent = '闸门挡住';
+        } else {
+          var pl = (ml.p_left === null || ml.p_left === undefined) ? '-' : Number(ml.p_left).toFixed(2);
+          var pr = (ml.p_right === null || ml.p_right === undefined) ? '-' : Number(ml.p_right).toFixed(2);
+          f.ml.textContent = ml.lane + ' L' + pl + ' / R' + pr;
+        }
+      }
       f.events.textContent = this.eventLog.length ? this.eventLog.join(' / ') : '-';
       f.speed.textContent = info.speed ? info.speed.toFixed(1) + ' m/s' : '-';
       f.count.textContent = String(info.objects || 0);

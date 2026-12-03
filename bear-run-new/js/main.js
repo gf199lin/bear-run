@@ -463,6 +463,72 @@
     bind('btn-debug', function () { game.debug.toggle(); });
     bind('debug-close', function () { game.debug.setVisible(false); });
 
+    // ---------- 左右判据：阈值 / 机器学习（2026-12-03）----------
+    // 两路判据在雷达桥接器里并行算，这里只决定游戏采用哪一路：
+    //   thr = 瞬时角度 + 阈值/迟滞（原来那套，已验收）
+    //   ml  = 12 维特征 + 16 隐单元的 MLP 车道
+    // 切换立即生效、不断线；选择写 localStorage，刷新页面后保留。
+    (function initLaneMode() {
+      var btn = $('btn-lanemode');
+      var q = queryParam('lanemode');
+      var saved = null;
+      try { saved = localStorage.getItem(RR.CFG.STORAGE_KEY_LANE_MODE); } catch (e) { /* 忽略 */ }
+      var initial = (q === 'ml' || q === 'thr')
+        ? q
+        : (saved === 'ml' ? 'ml' : 'thr');
+
+      function paint(mode, applied) {
+        RR.CFG.RADAR.laneMode = mode;
+        if (!btn) return;
+        btn.textContent = '判据 ' + (mode === 'ml' ? 'ML' : '阈值');
+        btn.style.color = mode === 'ml' ? '#7ef0a8' : '';
+        btn.title = (mode === 'ml'
+          ? '当前：机器学习（12 维特征 + 16 隐单元）。点击 / 按 M 切回阈值'
+          : '当前：阈值 + 迟滞。点击 / 按 M 切到机器学习')
+          + (applied === null ? '\n（当前输入源不是雷达；接入雷达后生效）' : '')
+          + (mode === 'ml'
+            ? '\n若角色一直不动：看桥接日志有没有「ML 判据：并行启用」'
+            : '');
+      }
+
+      function apply(mode, persist) {
+        var m2 = (mode === 'ml') ? 'ml' : 'thr';
+        var applied = null;
+        if (game.input && game.input.setLaneMode) applied = game.input.setLaneMode(m2);
+        paint(m2, applied);
+        if (persist) {
+          try { localStorage.setItem(RR.CFG.STORAGE_KEY_LANE_MODE, m2); } catch (e) { /* 忽略 */ }
+        }
+        if (game.debug && game.debug.visible) {
+          game.debug.logEvent('判据 ' + (m2 === 'ml' ? 'ML' : '阈值'));
+        }
+        return m2;
+      }
+
+      apply(initial, false);
+
+      if (btn) {
+        btn.addEventListener('click', function () {
+          apply(RR.CFG.RADAR.laneMode === 'ml' ? 'thr' : 'ml', true);
+        });
+      }
+
+      // 热键 M：输入框里不抢键；登录层盖着时不抢（与 Game._onKey 的判断一致）。
+      global.addEventListener('keydown', function (e) {
+        if (e.repeat || (e.key !== 'm' && e.key !== 'M')) return;
+        var t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+        if (RR.Auth && !(RR.Auth.canPlay ? RR.Auth.canPlay() : RR.Auth.loggedIn())) return;
+        e.preventDefault();
+        apply(RR.CFG.RADAR.laneMode === 'ml' ? 'thr' : 'ml', true);
+      });
+
+      RR.LaneMode = {
+        apply: apply,
+        current: function () { return RR.CFG.RADAR.laneMode; }
+      };
+    })();
+
     // 雷达校准（新手教程）入口
     bind('btn-calib', function () { openCalibration(); });
 

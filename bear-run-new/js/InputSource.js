@@ -50,6 +50,12 @@
     detach() {}
     update() {}
 
+    /** 切换左右判据（只有雷达输入源实现；其它源返回 null） */
+    setLaneMode() { return null; }
+
+    /** 当前 ML 判据帧信息（调试/UI 用；非雷达源为 null） */
+    getLaneModeInfo() { return null; }
+
     emit(type) {
       this.lastEvents.push(type);
       if (this.lastEvents.length > 5) this.lastEvents.shift();
@@ -184,6 +190,10 @@
       this.frameCount = 0;
       this.lastFrameAt = 0;
       this._intervals = [];
+      // 左右判据：'thr'（瞬时角度 + 阈值/迟滞）| 'ml'（机器学习车道）。
+      // 由 InputManager.setLaneMode 热改，不用断线重连。
+      this.laneMode = (R.laneMode === 'ml') ? 'ml' : 'thr';
+      this.lastMl = null;
     }
 
     reset() {
@@ -195,6 +205,12 @@
       this.lastConfidence = 1;
       this.lastRaw = null;
       this.lastLaneAt = 0;
+    }
+
+    /** 切换左右判据；返回实际生效的值。切换立即生效，下一帧按 maxStep 对齐。 */
+    setLaneMode(mode) {
+      this.laneMode = (mode === 'ml') ? 'ml' : 'thr';
+      return this.laneMode;
     }
 
     /**
@@ -229,30 +245,47 @@
       this.lastX = x;
       this.lastHeight = height;
 
-      // ---- 车道判定（强度分档 + 迟滞）----
-      // |x| 是"偏了多少"的归一化值（1.0 = scaleDeg 度）。
-      //   中间(1) → 左右(0/2)：只认 enterThreshold（0.36）；
-      //   一边(0/2) → 对面：要 bigStepThreshold（0.62），防手一晃跨两个跑道；
-      //   一边(0/2) → 回中间：退出到 exitThreshold（0.22）就回去。
-      // 教训：中间→边上绝不能套 bigStep，否则要 0.62 才换道，手感就是"挥了手不动"。
-      var bigEnter = num(R.bigStepThreshold, 0.62);
+      // ---- 左右判据：阈值（thr）或机器学习（ml）----
+      // 两种判据只决定"这一帧该在哪条道"，后面的单帧限档 / 冷却 / 差分事件完全共用，
+      // 所以切换不会改变动作节奏，可以直接对比手感。
+      var mode = (R.laneMode === 'ml') ? 'ml' : 'thr';
+      var mlInfo = (frame.raw && frame.raw.ml) || null;
+      this.lastMl = mlInfo;
       var lane = this.lane;
-      if (this.lane === 1) {
-        // 第一优先级：大幅跨步。单帧限档会把"从一边跨到另一边"先压成中间，下一帧必须放过。
-        if (x >= bigEnter) lane = 2;
-        else if (x <= -bigEnter) lane = 0;
-        // 小幅：只认 enterThreshold，而且必须"从中间穿过去"。
-        // 否则从左边拉到中间位置(x=0.3)会被连判两次：先回中间、下一帧又进右道 —— 小移动变跨两根。
-        // 两个放行条件：①上一帧还在中线带内（刚从中间穿过门）；
-        // ②这一帧还在往同方向继续移动（不能因为"从边道拉到中间位置"就永远卡在中间）。
-        else if (x <= -R.enterThreshold && (prevX > -R.enterThreshold || x < prevX - 0.05)) lane = 0;
-        else if (x >= R.enterThreshold && (prevX < R.enterThreshold || x > prevX + 0.05)) lane = 2;
-      } else if (this.lane === 0) {
-        if (x >= bigEnter) lane = 2;                 // 大幅：从最左跨到最右
-        else if (x >= -R.exitThreshold) lane = 1;    // 收回一点：回中间
+
+      if (mode === 'ml') {
+        // ML 车道由桥接器并行算出（raw.ml.lane）。valid=false 表示这一帧信息不可用，
+        // 此时 lane 本身就是上次的判定（识别器不更新），照用即可。
+        // 切换瞬间如果 ML 认为你在别的车道，会按 maxStep 正常补位（最多一帧一格），
+        // 这样游戏车道始终与判据一致，不会在后续动作里错位。
+        if (mlInfo && mlInfo.lane) {
+          lane = mlInfo.lane === 'LEFT' ? 0 : (mlInfo.lane === 'RIGHT' ? 2 : 1);
+        }
       } else {
-        if (x <= -bigEnter) lane = 0;                // 大幅：从最右跨到最左
-        else if (x <= R.exitThreshold) lane = 1;     // 收回一点：回中间
+        // ---- 车道判定（强度分档 + 迟滞）----
+        // |x| 是"偏了多少"的归一化值（1.0 = scaleDeg 度）。
+        //   中间(1) → 左右(0/2)：只认 enterThreshold（0.36）；
+        //   一边(0/2) → 对面：要 bigStepThreshold（0.62），防手一晃跨两个跑道；
+        //   一边(0/2) → 回中间：退出到 exitThreshold（0.22）就回去。
+        // 教训：中间→边上绝不能套 bigStep，否则要 0.62 才换道，手感就是"挥了手不动"。
+        var bigEnter = num(R.bigStepThreshold, 0.62);
+        if (this.lane === 1) {
+          // 第一优先级：大幅跨步。单帧限档会把"从一边跨到另一边"先压成中间，下一帧必须放过。
+          if (x >= bigEnter) lane = 2;
+          else if (x <= -bigEnter) lane = 0;
+          // 小幅：只认 enterThreshold，而且必须"从中间穿过去"。
+          // 否则从左边拉到中间位置(x=0.3)会被连判两次：先回中间、下一帧又进右道 —— 小移动变跨两根。
+          // 两个放行条件：①上一帧还在中线带内（刚从中间穿过门）；
+          // ②这一帧还在往同方向继续移动（不能因为"从边道拉到中间位置"就永远卡在中间）。
+          else if (x <= -R.enterThreshold && (prevX > -R.enterThreshold || x < prevX - 0.05)) lane = 0;
+          else if (x >= R.enterThreshold && (prevX < R.enterThreshold || x > prevX + 0.05)) lane = 2;
+        } else if (this.lane === 0) {
+          if (x >= bigEnter) lane = 2;                 // 大幅：从最左跨到最右
+          else if (x >= -R.exitThreshold) lane = 1;    // 收回一点：回中间
+        } else {
+          if (x <= -bigEnter) lane = 0;                // 大幅：从最右跨到最左
+          else if (x <= R.exitThreshold) lane = 1;     // 收回一点：回中间
+        }
       }
 
       // ---- 单帧限档 + 换道冷却 ----
@@ -312,6 +345,9 @@
       this.statusText = '未连接';
       this.hint = this.url;
     }
+
+    setLaneMode(mode) { return this.decoder.setLaneMode(mode); }
+    getLaneModeInfo() { return this.decoder.lastMl; }
 
     attach() {
       this.closedByUser = false;
@@ -629,6 +665,9 @@
       this.frameRate = 0;
       this.latency = null;
     }
+
+    setLaneMode(mode) { return this.lr.decoder.setLaneMode(mode); }
+    getLaneModeInfo() { return this.lr.decoder.lastMl; }
 
     attach() { this.lr.attach(); this.ud.attach(); }
 
@@ -1194,6 +1233,17 @@
 
     update(dt) {
       if (this.source && this.source.update) this.source.update(dt);
+    }
+
+    /** 热切换左右判据：'thr' | 'ml'。返回实际生效值（非雷达源为 null）。 */
+    setLaneMode(mode) {
+      if (!this.source || !this.source.setLaneMode) return null;
+      return this.source.setLaneMode(mode);
+    }
+
+    getLaneModeInfo() {
+      if (!this.source || !this.source.getLaneModeInfo) return null;
+      return this.source.getLaneModeInfo();
     }
 
     detach() {

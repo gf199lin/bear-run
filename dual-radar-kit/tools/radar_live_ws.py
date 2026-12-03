@@ -355,6 +355,14 @@ def main():
     ap.add_argument('--x-amp', type=float, default=0.6, help='车道电平幅值')
     ap.add_argument('--mode', default='pos', choices=['pos', 'event'],
                     help='pos=瞬时角度出位置电平(低延迟,默认)；event=识别器离散事件(~2s)')
+    ap.add_argument('--crit', default=None, choices=['xbase', 'ml', 'delta', 'drift'],
+                    help='--mode event 下左右判据（pos 模式不受影响）。'
+                         '默认沿用 radar_actions 的 xbase')
+    ap.add_argument('--lane-model', default=None,
+                    help='crit=ml 的模型 JSON；默认 radar-pointcloud/models/lane_mlp.json')
+    ap.add_argument('--no-ml', action='store_true',
+                    help='不并行运行 ML 判据。默认并行跑一路 ML，'
+                         '这样游戏里能随时切换判据而不用重启桥接')
     ap.add_argument('--scale-deg', type=float, default=20.0,
                     help='位置电平满幅对应的角度(度)：20° 时约 7.2° 触发换道')
     ap.add_argument('--zero-secs', type=float, default=3.0,
@@ -468,9 +476,37 @@ def main():
         # 默认 calib.json 是 1T2R 实测（band 0.681~1.363 m）；
         # 2T4R 距离分辨率不同（0.15 m），不能套用同一距离带 → 走 auto
         rec_kw['band'] = 'auto'
-    rec = ActionRecognizer(calib=calib, **rec_kw)
-    log('识别器：band=%s calib=%s' % (rec.band if hasattr(rec, 'band') else 'auto',
-                                    os.path.basename(calib) if calib else '无'))
+    rec_main_kw = dict(rec_kw)
+    if args.crit:
+        rec_main_kw['crit'] = args.crit
+        if args.crit == 'ml':
+            _m = args.lane_model or os.path.join(PIPELINE_DIR, 'models', 'lane_mlp.json')
+            rec_main_kw['lane_model'] = _m
+    rec = ActionRecognizer(calib=calib, **rec_main_kw)
+    log('识别器：crit=%s band=%s calib=%s'
+        % (getattr(rec, 'crit', '?'),
+           rec.band if hasattr(rec, 'band') else 'auto',
+           os.path.basename(calib) if calib else '无'))
+
+    # ---- ML 判据旁路（2026-12-03）--------------------------------------
+    # 与主识别器吃同一批点云、各自维护状态，只额外算一路。
+    # 目的：游戏里点「判据」或按 M 就能在阈值/ML 之间切，**不重启桥接**，
+    # 现场对比不用管线重连（重连会丢零点，两边的体验就不公平了）。
+    rec_ml = None
+    if args.role in ('lr', 'both') and not args.no_ml:
+        try:
+            # 与 radar_actions.py 的 main() 用同一份导出权重（12 KB）。
+            _ml_model = args.lane_model or os.path.join(
+                PIPELINE_DIR, 'models', 'lane_mlp.json')
+            if not os.path.isfile(_ml_model):
+                raise FileNotFoundError(_ml_model)
+            rec_ml = ActionRecognizer(calib=calib, crit='ml',
+                                      lane_model=_ml_model, **rec_kw)
+            log('ML 判据：并行启用 thr=%.2f release=%.2f（游戏里按 M 切换）'
+                % (rec_ml.ml_thr, rec_ml.ml_release))
+        except Exception as _e:
+            rec_ml = None
+            log('!! ML 判据启用失败，游戏里只剩阈值判据：%r' % (_e,))
 
     state = {'lane': 'CENTER', 'jump': 0.0, 'crouch': 0.0, 'n': 0, 'sm': None}
 
@@ -644,7 +680,16 @@ def main():
 
     def on_frame(z0, z1, stats):
         pts, _noise = proc.process(z0, z1)
-        out = rec.push(pts, t=time.time())
+        now = time.time()
+        out = rec.push(pts, t=now)
+        # ML 旁路：同一帧、同一时间戳。失败只降级，不影响主判据。
+        out_ml = None
+        if rec_ml is not None:
+            try:
+                out_ml = rec_ml.push(pts, t=now)
+            except Exception as _e:
+                if state['n'] % 200 == 0:
+                    log('ml 异常: %r' % (_e,))
         az_hint = track_az(pts)
         state['n'] += 1
 
@@ -695,6 +740,20 @@ def main():
         extra = {'events': fired}
         if state.get('sm') is not None:
             extra['sm'] = state['sm']
+        # ML 判据结果：游戏端 laneMode='ml' 时直接用它，'thr' 时忽略。
+        # valid=None 表示长窗还没凑够（热身中），游戏端应保持不动而不是当成 CENTER。
+        if out_ml is not None:
+            mf = out_ml.get('features') or {}
+            mp = mf.get('ml_p') or [None, None]
+            extra['ml'] = {
+                'lane': out_ml.get('lane') or 'CENTER',
+                'valid': mf.get('ml_valid'),
+                'p_left': mp[0],
+                'p_right': mp[1],
+                'samples': len(rec_ml._mlbuf),
+                'thr': rec_ml.ml_thr,
+                'release': rec_ml.ml_release,
+            }
         f = emit(out, int(time.time() * 1000), board, float(feat.get('py') or 0.0),
                  int(feat.get('n') or 0), extra, az_hint=az_hint)
 
@@ -702,10 +761,15 @@ def main():
             fps = stats.get('fps')
             fps = float(fps) if fps is not None else 0.0
             if fired or state['n'] % 10 == 1:
-                log('帧%d fps=%.1f az=%s zero=%s x=%.2f h=%.2f r=%.2f n=%s c=%.2f 客户端=%d %s'
+                _m = f['raw'].get('ml')
+                _mtxt = ''
+                if _m:
+                    _flag = 'ok' if _m['valid'] else ('warm' if _m['valid'] is None else 'no')
+                    _mtxt = ' ml=%s/%s' % (_m['lane'], _flag)
+                log('帧%d fps=%.1f az=%s zero=%s x=%.2f h=%.2f r=%.2f n=%s c=%.2f 客户端=%d%s %s'
                     % (state['n'], fps, f['raw'].get('az'), f['raw'].get('zero'),
                        f['x'], f['height'], float(feat.get('py') or 0.0),
-                       feat.get('n'), f['confidence'], hub.count(),
+                       feat.get('n'), f['confidence'], hub.count(), _mtxt,
                        ('事件:' + ','.join(fired)) if fired else ''))
 
     stop = threading.Event()

@@ -1957,6 +1957,7 @@ html, body {
   <!-- ========== 右下角按钮 ========== -->
   <div id="top-buttons">
     <button id="btn-sound" class="icon-btn" type="button" title="音效开关">音效</button>
+    <button id="btn-lanemode" class="icon-btn" type="button" title="左右换道判据：阈值 ↔ 机器学习（快捷键 M）">判据 阈值</button>
     <button id="btn-debug" class="icon-btn" type="button">面板</button>
     <button id="btn-pause" class="icon-btn" type="button">暂停</button>
   </div>
@@ -1981,6 +1982,8 @@ html, body {
       <div class="debug-row"><span>crouch</span><b id="dbg-crouch">-</b></div>
       <hr />
       <div class="debug-row"><span>判定车道</span><b id="dbg-lane">-</b></div>
+      <div class="debug-row"><span>左右判据</span><b id="dbg-mlmode">-</b></div>
+      <div class="debug-row"><span>ML 输出</span><b id="dbg-ml">-</b></div>
       <div class="debug-row"><span>触发事件</span><b id="dbg-events">-</b></div>
       <div class="debug-row"><span>当前速度</span><b id="dbg-speed">-</b></div>
       <div class="debug-row"><span>场上对象</span><b id="dbg-count">-</b></div>
@@ -2727,6 +2730,13 @@ html, body {
       // 拉到 180 会吞掉一帧连续动作，现场反馈"不灵敏"就是它造成的。
       laneCooldownMs: 120,
 
+      // ---- 左右判据（2026-12-03）----
+      // 'thr' = 瞬时角度 + 阈值/迟滞（默认，项目已验收）
+      // 'ml'  = 雷达桥接器并行算出的 ML 车道（12 维特征 + 16 隐单元，纯 numpy）
+      // 游戏里点右上角「判据」或按 M 键随时切，不用重启任何进程。
+      // 切换后第一帧直接对齐到 ML 车道，不会因为状态差而补发一次假换道。
+      laneMode: 'thr',
+
       jumpThreshold: 0.5,
       crouchThreshold: 0.5,
       minConfidence: 0.3,
@@ -2842,7 +2852,9 @@ html, body {
     STORAGE_KEY_RADAR_URL: 'bear-run:radar:url',
     // 双雷达：第二路（上下）地址 + 是否启用。由联调台写入，?radar2= 也会写。
     STORAGE_KEY_RADAR_URL_UD: 'bear-run:radar:url2',
-    STORAGE_KEY_RADAR_DUAL: 'bear-run:radar:dual'
+    STORAGE_KEY_RADAR_DUAL: 'bear-run:radar:dual',
+    // 左右判据：'thr'（阈值）/ 'ml'（机器学习）。重启页面后保留上次选择。
+    STORAGE_KEY_LANE_MODE: 'bear-run:radar:lane-mode'
   };
 
 })(window);
@@ -3706,6 +3718,12 @@ html, body {
     detach() {}
     update() {}
 
+    /** 切换左右判据（只有雷达输入源实现；其它源返回 null） */
+    setLaneMode() { return null; }
+
+    /** 当前 ML 判据帧信息（调试/UI 用；非雷达源为 null） */
+    getLaneModeInfo() { return null; }
+
     emit(type) {
       this.lastEvents.push(type);
       if (this.lastEvents.length > 5) this.lastEvents.shift();
@@ -3853,6 +3871,10 @@ html, body {
       this.frameCount = 0;
       this.lastFrameAt = 0;
       this._intervals = [];
+      // 左右判据：'thr'（瞬时角度 + 阈值/迟滞）| 'ml'（机器学习车道）。
+      // 由 InputManager.setLaneMode 热改，不用断线重连。
+      this.laneMode = (R.laneMode === 'ml') ? 'ml' : 'thr';
+      this.lastMl = null;
     }
 
     reset() {
@@ -3864,6 +3886,12 @@ html, body {
       this.lastConfidence = 1;
       this.lastRaw = null;
       this.lastLaneAt = 0;
+    }
+
+    /** 切换左右判据；返回实际生效的值。切换立即生效，下一帧按 maxStep 对齐。 */
+    setLaneMode(mode) {
+      this.laneMode = (mode === 'ml') ? 'ml' : 'thr';
+      return this.laneMode;
     }
 
     /**
@@ -3898,30 +3926,47 @@ html, body {
       this.lastX = x;
       this.lastHeight = height;
 
-      // ---- 车道判定（强度分档 + 迟滞）----
-      // |x| 是"偏了多少"的归一化值（1.0 = scaleDeg 度）。
-      //   中间(1) → 左右(0/2)：只认 enterThreshold（0.36）；
-      //   一边(0/2) → 对面：要 bigStepThreshold（0.62），防手一晃跨两个跑道；
-      //   一边(0/2) → 回中间：退出到 exitThreshold（0.22）就回去。
-      // 教训：中间→边上绝不能套 bigStep，否则要 0.62 才换道，手感就是"挥了手不动"。
-      var bigEnter = num(R.bigStepThreshold, 0.62);
+      // ---- 左右判据：阈值（thr）或机器学习（ml）----
+      // 两种判据只决定"这一帧该在哪条道"，后面的单帧限档 / 冷却 / 差分事件完全共用，
+      // 所以切换不会改变动作节奏，可以直接对比手感。
+      var mode = (R.laneMode === 'ml') ? 'ml' : 'thr';
+      var mlInfo = (frame.raw && frame.raw.ml) || null;
+      this.lastMl = mlInfo;
       var lane = this.lane;
-      if (this.lane === 1) {
-        // 第一优先级：大幅跨步。单帧限档会把"从一边跨到另一边"先压成中间，下一帧必须放过。
-        if (x >= bigEnter) lane = 2;
-        else if (x <= -bigEnter) lane = 0;
-        // 小幅：只认 enterThreshold，而且必须"从中间穿过去"。
-        // 否则从左边拉到中间位置(x=0.3)会被连判两次：先回中间、下一帧又进右道 —— 小移动变跨两根。
-        // 两个放行条件：①上一帧还在中线带内（刚从中间穿过门）；
-        // ②这一帧还在往同方向继续移动（不能因为"从边道拉到中间位置"就永远卡在中间）。
-        else if (x <= -R.enterThreshold && (prevX > -R.enterThreshold || x < prevX - 0.05)) lane = 0;
-        else if (x >= R.enterThreshold && (prevX < R.enterThreshold || x > prevX + 0.05)) lane = 2;
-      } else if (this.lane === 0) {
-        if (x >= bigEnter) lane = 2;                 // 大幅：从最左跨到最右
-        else if (x >= -R.exitThreshold) lane = 1;    // 收回一点：回中间
+
+      if (mode === 'ml') {
+        // ML 车道由桥接器并行算出（raw.ml.lane）。valid=false 表示这一帧信息不可用，
+        // 此时 lane 本身就是上次的判定（识别器不更新），照用即可。
+        // 切换瞬间如果 ML 认为你在别的车道，会按 maxStep 正常补位（最多一帧一格），
+        // 这样游戏车道始终与判据一致，不会在后续动作里错位。
+        if (mlInfo && mlInfo.lane) {
+          lane = mlInfo.lane === 'LEFT' ? 0 : (mlInfo.lane === 'RIGHT' ? 2 : 1);
+        }
       } else {
-        if (x <= -bigEnter) lane = 0;                // 大幅：从最右跨到最左
-        else if (x <= R.exitThreshold) lane = 1;     // 收回一点：回中间
+        // ---- 车道判定（强度分档 + 迟滞）----
+        // |x| 是"偏了多少"的归一化值（1.0 = scaleDeg 度）。
+        //   中间(1) → 左右(0/2)：只认 enterThreshold（0.36）；
+        //   一边(0/2) → 对面：要 bigStepThreshold（0.62），防手一晃跨两个跑道；
+        //   一边(0/2) → 回中间：退出到 exitThreshold（0.22）就回去。
+        // 教训：中间→边上绝不能套 bigStep，否则要 0.62 才换道，手感就是"挥了手不动"。
+        var bigEnter = num(R.bigStepThreshold, 0.62);
+        if (this.lane === 1) {
+          // 第一优先级：大幅跨步。单帧限档会把"从一边跨到另一边"先压成中间，下一帧必须放过。
+          if (x >= bigEnter) lane = 2;
+          else if (x <= -bigEnter) lane = 0;
+          // 小幅：只认 enterThreshold，而且必须"从中间穿过去"。
+          // 否则从左边拉到中间位置(x=0.3)会被连判两次：先回中间、下一帧又进右道 —— 小移动变跨两根。
+          // 两个放行条件：①上一帧还在中线带内（刚从中间穿过门）；
+          // ②这一帧还在往同方向继续移动（不能因为"从边道拉到中间位置"就永远卡在中间）。
+          else if (x <= -R.enterThreshold && (prevX > -R.enterThreshold || x < prevX - 0.05)) lane = 0;
+          else if (x >= R.enterThreshold && (prevX < R.enterThreshold || x > prevX + 0.05)) lane = 2;
+        } else if (this.lane === 0) {
+          if (x >= bigEnter) lane = 2;                 // 大幅：从最左跨到最右
+          else if (x >= -R.exitThreshold) lane = 1;    // 收回一点：回中间
+        } else {
+          if (x <= -bigEnter) lane = 0;                // 大幅：从最右跨到最左
+          else if (x <= R.exitThreshold) lane = 1;     // 收回一点：回中间
+        }
       }
 
       // ---- 单帧限档 + 换道冷却 ----
@@ -3981,6 +4026,9 @@ html, body {
       this.statusText = '未连接';
       this.hint = this.url;
     }
+
+    setLaneMode(mode) { return this.decoder.setLaneMode(mode); }
+    getLaneModeInfo() { return this.decoder.lastMl; }
 
     attach() {
       this.closedByUser = false;
@@ -4298,6 +4346,9 @@ html, body {
       this.frameRate = 0;
       this.latency = null;
     }
+
+    setLaneMode(mode) { return this.lr.decoder.setLaneMode(mode); }
+    getLaneModeInfo() { return this.lr.decoder.lastMl; }
 
     attach() { this.lr.attach(); this.ud.attach(); }
 
@@ -4863,6 +4914,17 @@ html, body {
 
     update(dt) {
       if (this.source && this.source.update) this.source.update(dt);
+    }
+
+    /** 热切换左右判据：'thr' | 'ml'。返回实际生效值（非雷达源为 null）。 */
+    setLaneMode(mode) {
+      if (!this.source || !this.source.setLaneMode) return null;
+      return this.source.setLaneMode(mode);
+    }
+
+    getLaneModeInfo() {
+      if (!this.source || !this.source.getLaneModeInfo) return null;
+      return this.source.getLaneModeInfo();
     }
 
     detach() {
@@ -10112,6 +10174,8 @@ html, body {
         jump: $('dbg-jump'),
         crouch: $('dbg-crouch'),
         lane: $('dbg-lane'),
+        mlmode: $('dbg-mlmode'),
+        ml: $('dbg-ml'),
         events: $('dbg-events'),
         speed: $('dbg-speed'),
         count: $('dbg-count')
@@ -10169,6 +10233,28 @@ html, body {
       }
 
       f.lane.textContent = (info.lane === null || info.lane === undefined) ? '-' : ('L' + info.lane);
+      // 左右判据 + ML 旁路输出：切换后想确认"到底走的是哪一路"就看这两行。
+      var mode = (RR.CFG && RR.CFG.RADAR && RR.CFG.RADAR.laneMode === 'ml') ? 'ML' : '阈值';
+      if (f.mlmode) f.mlmode.textContent = mode;
+      if (f.ml) {
+        var ml = null;
+        if (fr) {
+          ml = (fr.lr && fr.lr.raw && fr.lr.raw.ml)
+            || (fr.raw && fr.raw.ml)
+            || null;
+        }
+        if (!ml) {
+          f.ml.textContent = '-';
+        } else if (ml.valid === null || ml.valid === undefined) {
+          f.ml.textContent = (ml.samples || 0) >= 40 ? '本帧无证据' : ('热身 ' + (ml.samples || 0) + '/40');
+        } else if (!ml.valid) {
+          f.ml.textContent = '闸门挡住';
+        } else {
+          var pl = (ml.p_left === null || ml.p_left === undefined) ? '-' : Number(ml.p_left).toFixed(2);
+          var pr = (ml.p_right === null || ml.p_right === undefined) ? '-' : Number(ml.p_right).toFixed(2);
+          f.ml.textContent = ml.lane + ' L' + pl + ' / R' + pr;
+        }
+      }
       f.events.textContent = this.eventLog.length ? this.eventLog.join(' / ') : '-';
       f.speed.textContent = info.speed ? info.speed.toFixed(1) + ' m/s' : '-';
       f.count.textContent = String(info.objects || 0);
@@ -13554,6 +13640,74 @@ RR.Tutorial = (function () {
 
     bind('btn-debug', function () { game.debug.toggle(); });
     bind('debug-close', function () { game.debug.setVisible(false); });
+
+    // ---------- 左右判据：阈值 / 机器学习（2026-12-03）----------
+    // 两路判据在雷达桥接器里并行算，这里只决定游戏采用哪一路：
+    //   thr = 瞬时角度 + 阈值/迟滞（原来那套，已验收）
+    //   ml  = 12 维特征 + 16 隐单元的 MLP 车道
+    // 切换立即生效、不断线；选择写 localStorage，刷新页面后保留。
+    (function initLaneMode() {
+      var btn = $('btn-lanemode');
+      var q = null;
+      try {
+        var m = /[?&]lanemode=(thr|ml)\b/.exec(location.search);
+        q = m ? m[1] : null;
+      } catch (e) { /* 忽略 */ }
+      var saved = null;
+      try { saved = localStorage.getItem(RR.CFG.STORAGE_KEY_LANE_MODE); } catch (e) { /* 忽略 */ }
+      var initial = q || (saved === 'ml' ? 'ml' : 'thr');
+
+      function paint(mode, applied) {
+        RR.CFG.RADAR.laneMode = mode;
+        if (!btn) return;
+        btn.textContent = '判据 ' + (mode === 'ml' ? 'ML' : '阈值');
+        btn.style.color = mode === 'ml' ? '#7ef0a8' : '';
+        btn.title = (mode === 'ml'
+          ? '当前：机器学习（12 维特征 + 16 隐单元）。点击 / 按 M 切回阈值'
+          : '当前：阈值 + 迟滞。点击 / 按 M 切到机器学习')
+          + (applied === null ? '\n（当前输入源不是雷达；接入雷达后生效）' : '')
+          + (mode === 'ml'
+            ? '\n若角色一直不动：看桥接日志有没有「ML 判据：并行启用」'
+            : '');
+      }
+
+      function apply(mode, persist) {
+        var m2 = (mode === 'ml') ? 'ml' : 'thr';
+        var applied = null;
+        if (game.input && game.input.setLaneMode) applied = game.input.setLaneMode(m2);
+        paint(m2, applied);
+        if (persist) {
+          try { localStorage.setItem(RR.CFG.STORAGE_KEY_LANE_MODE, m2); } catch (e) { /* 忽略 */ }
+        }
+        if (game.debug && game.debug.visible) {
+          game.debug.logEvent('判据 ' + (m2 === 'ml' ? 'ML' : '阈值'));
+        }
+        return m2;
+      }
+
+      apply(initial, false);
+
+      if (btn) {
+        btn.addEventListener('click', function () {
+          apply(RR.CFG.RADAR.laneMode === 'ml' ? 'thr' : 'ml', true);
+        });
+      }
+
+      // 热键 M：输入框里不抢键；登录层盖着时不抢（与 Game._onKey 的判断一致）。
+      window.addEventListener('keydown', function (e) {
+        if (e.repeat || (e.key !== 'm' && e.key !== 'M')) return;
+        var t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+        if (RR.Auth && !(RR.Auth.canPlay ? RR.Auth.canPlay() : RR.Auth.loggedIn())) return;
+        e.preventDefault();
+        apply(RR.CFG.RADAR.laneMode === 'ml' ? 'thr' : 'ml', true);
+      });
+
+      RR.LaneMode = {
+        apply: apply,
+        current: function () { return RR.CFG.RADAR.laneMode; }
+      };
+    })();
 
     // 雷达校准（新手教程）入口
     // ---- 多玩家：名字 + 下拉 + 个人校准 ----
