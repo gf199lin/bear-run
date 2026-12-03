@@ -76,6 +76,22 @@ def classify(text):
 
 _orig_cue = sc.cue
 
+# cue 文本 -> 动作。segment_capture 的文案是唯一真值来源，这里只做字符串映射，
+# 不额外传参，免得两边各写一份动作表后走样。
+MOVE_MARKS = (
+    ('【左】', 'LEFT'),
+    ('【右】', 'RIGHT'),
+    ('连跳', 'JUMP'),
+    ('蹲', 'DUCK'),
+)
+
+
+def action_of(text):
+    for mark, name in MOVE_MARKS:
+        if mark in text:
+            return name
+    return ''
+
 
 def cue(secs, text, **kw):
     ph = classify(text)
@@ -83,10 +99,9 @@ def cue(secs, text, **kw):
     upd = dict(text=text, phase=ph, t_start=now, t_end=now + secs, dur=secs)
     if ph == 'move':
         upd['move_no'] = WEB.get('move_no', 0) + 1
-        if '【左】' in text:
-            upd['action'] = 'LEFT'
-        elif '【右】' in text:
-            upd['action'] = 'RIGHT'
+        act = action_of(text)
+        if act:
+            upd['action'] = act
     _set(**upd)
     return _orig_cue(secs, text, **kw)
 

@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>摆位校准向导</title>
+<style>
+  :root{
+    --bg:#0b1020; --fg:#e8eefc; --dim:#8b9ac0;
+    --ok:#4ade80; --bad:#f87171; --run:#60a5fa; --warn:#fbbf24;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%,#16224a 0%,var(--bg) 60%);
+    color:var(--fg); font-family:"Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;
+    min-height:100vh; display:flex; flex-direction:column; align-items:center;
+    padding:32px 24px; user-select:none;
+  }
+  .top{display:flex;align-items:center;gap:16px;color:var(--dim);font-size:18px;letter-spacing:.08em}
+  .top b{color:var(--fg)}
+  h1{font-size:clamp(34px,5vw,56px);font-weight:800;margin:14px 0 6px;text-align:center;line-height:1.15}
+  .desc{color:var(--dim);font-size:clamp(18px,2.2vw,24px);text-align:center;margin-bottom:28px}
+  .stage{width:min(1100px,96vw);display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:center}
+  .card{
+    background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
+    border-radius:24px; padding:28px; backdrop-filter:blur(6px);
+  }
+  .azlabel{color:var(--dim);font-size:20px;letter-spacing:.1em;text-align:center}
+  .azval{font-size:clamp(64px,11vw,132px);font-weight:900;text-align:center;font-variant-numeric:tabular-nums;line-height:1}
+  .azval.pos{color:#7dd3fc}
+  .azval.neg{color:#fca5a5}
+  .azval.none{color:#475569}
+  .sub{display:flex;justify-content:space-around;color:var(--dim);font-size:18px;margin-top:18px}
+  .sub b{color:var(--fg);font-size:24px;font-weight:700}
+  .timer{font-size:clamp(52px,8vw,96px);font-weight:900;text-align:center;font-variant-numeric:tabular-nums;color:var(--run);line-height:1}
+  .bar{height:14px;border-radius:9px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:22px}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3b82f6,#60a5fa);transition:width .2s linear;border-radius:9px}
+  .dots{display:flex;gap:12px;justify-content:center;margin-top:24px;align-items:center}
+  .dot{width:22px;height:22px;border-radius:50%;background:rgba(255,255,255,.14)}
+  .dot.on{background:var(--run);box-shadow:0 0 16px rgba(96,165,250,.7)}
+  .rep{color:var(--dim);font-size:18px;margin-left:12px}
+  .state{display:inline-block;padding:6px 18px;border-radius:999px;font-size:18px;font-weight:700}
+  .state.walk{background:rgba(74,222,128,.16);color:var(--ok)}
+  .state.back{background:rgba(148,163,184,.16);color:var(--dim)}
+  .verdict{width:min(1100px,96vw);display:none;flex-direction:column;gap:20px}
+  .vhead{font-size:clamp(40px,6vw,72px);font-weight:900;text-align:center}
+  .vhead.ok{color:var(--ok)} .vhead.bad{color:var(--bad)}
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+  .k{background:rgba(255,255,255,.04);border-radius:18px;padding:18px;text-align:center}
+  .k .n{font-size:16px;color:var(--dim)}
+  .k .v{font-size:clamp(28px,3.4vw,44px);font-weight:800;margin-top:6px;font-variant-numeric:tabular-nums}
+  .k .v.ok{color:var(--ok)} .k .v.bad{color:var(--bad)}
+  ul{margin-top:8px;padding-left:22px;line-height:1.9;font-size:19px}
+  .advice{color:var(--warn)}
+  .foot{color:#556;font-size:14px;margin-top:26px;text-align:center;line-height:1.8}
+  .sound{position:fixed;right:20px;top:20px;background:rgba(255,255,255,.08);border-radius:999px;
+    padding:8px 16px;font-size:14px;color:var(--dim);cursor:pointer;border:1px solid rgba(255,255,255,.1)}
+  .sound.on{color:var(--ok);border-color:rgba(74,222,128,.4)}
+</style>
+</head>
+<body>
+<div class="sound" id="sound">🔇 点我开启语音</div>
+
+<div class="top">摆位校准向导 · 第 <b id="step">1</b> / 4 步</div>
+<h1 id="title">站好，别动</h1>
+<div class="desc" id="desc">正在准备…</div>
+
+<div class="stage" id="stage">
+  <div class="card">
+    <div class="azlabel">当前方位角</div>
+    <div class="azval none" id="az">—</div>
+    <div class="sub">
+      <div>点/帧 <b id="npts">0</b></div>
+      <div>检出 <b id="det">0%</b></div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="timer" id="timer">—</div>
+    <div class="bar"><i id="barfill"></i></div>
+    <div class="dots" id="dots"></div>
+    <div style="text-align:center;margin-top:18px">
+      <span class="state back" id="walkstate">准备</span>
+    </div>
+  </div>
+</div>
+
+<div class="verdict" id="verdict">
+  <div class="vhead ok" id="vhead">通过</div>
+  <div class="grid4" id="vgrid"></div>
+  <div class="card" id="vlist"></div>
+  <div class="foot" id="vfoot"></div>
+</div>
+
+<div class="foot" id="foot">正在等待雷达数据…</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastPhase = null, soundOn = false, done = false;
+
+const PHASE_TITLE = {
+  warmup: '站好，别动',
+  idle:   '保持不动',
+  left:   '向左跨一步',
+  right:  '向右跨一步',
+  verdict:'判定'
+};
+const PHASE_STEP = { warmup:1, idle:2, left:3, right:4, verdict:4 };
+const SPEAK = {
+  warmup: '站好，双手自然下垂，不要动',
+  idle:   '保持不动，正在测静息基线',
+  left:   '开始向左走。向左走一步，再走回来，重复五次',
+  right:  '开始向右走。向右走一步，再走回来，重复五次'
+};
+
+$('sound').onclick = () => {
+  soundOn = true;
+  $('sound').classList.add('on');
+  $('sound').textContent = '🔊 语音已开启';
+  try { speechSynthesis.speak(new SpeechSynthesisUtterance('语音已开启')); } catch(e){}
+};
+
+function say(text){
+  if(!soundOn) return;
+  try{
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN'; u.rate = 1.05; u.pitch = 1.0;
+    speechSynthesis.speak(u);
+  }catch(e){}
+}
+
+function setDot(n, total, on){
+  let h = '';
+  for(let i=0;i<total;i++) h += `<div class="dot ${i<n?'on':''}"></div>`;
+  h += `<span class="rep">${Math.max(1,Math.min(n||1,total))} / ${total}</span>`;
+  $('dots').innerHTML = h;
+}
+
+function render(s){
+  if(s.done && s.results){
+    if(!done){ done = true; showVerdict(s); }
+    return;
+  }
+  $('stage').style.display = 'grid';
+  $('verdict').style.display = 'none';
+
+  if(s.phase !== lastPhase){
+    lastPhase = s.phase;
+    $('title').textContent = PHASE_TITLE[s.phase] || s.phase;
+    $('step').textContent = PHASE_STEP[s.phase] || 1;
+    $('desc').textContent = s.desc || '';
+    if(SPEAK[s.phase]) say(SPEAK[s.phase]);
+  }
+
+  const az = s.az;
+  const el = $('az');
+  if(az === null || az === undefined){
+    el.textContent = '—'; el.className = 'azval none';
+  } else {
+    el.textContent = (az>0?'+':'') + az.toFixed(1) + '°';
+    el.className = 'azval ' + (az >= 0 ? 'pos' : 'neg');
+  }
+  $('npts').textContent = s.npts;
+  $('det').textContent = Math.round(s.det_rate*100) + '%';
+
+  if(s.phase === 'left' || s.phase === 'right'){
+    $('timer').textContent = s.walk ? '走' : '回';
+    $('timer').style.color = s.walk ? 'var(--ok)' : 'var(--dim)';
+    $('walkstate').textContent = s.walk ? '走出来' : '走回来';
+    $('walkstate').className = 'state ' + (s.walk ? 'walk' : 'back');
+    setDot(s.rep, s.reps, true);
+  } else {
+    $('timer').textContent = Math.ceil(s.remaining);
+    $('timer').style.color = 'var(--run)';
+    $('walkstate').textContent = s.phase==='idle' ? '保持不动' : '准备';
+    $('walkstate').className = 'state back';
+    $('dots').innerHTML = '';
+  }
+
+  const gotData = (s.frames && s.frames > 0) || (s.npts > 0) || (s.det_rate > 0);
+  if(gotData){
+    $('foot').textContent = '数据流正常 · 已收 ' + s.frames + ' 帧';
+  } else {
+    $('foot').textContent = '正在等待雷达数据…（点/帧 出现数字就说明通了）';
+  }
+
+  const p = s.duration > 0 ? Math.min(1, s.elapsed / s.duration) : 0;
+  $('barfill').style.width = (p*100).toFixed(1) + '%';
+}
+
+function fmt(v, unit){
+  if(v === null || v === undefined) return '—';
+  return v + unit;
+}
+
+function showVerdict(s){
+  const r = s.results;
+  $('stage').style.display = 'none';
+  $('verdict').style.display = 'flex';
+  $('title').textContent = r.ok ? '摆位合格' : '摆位不合格';
+  $('step').textContent = '4';
+  $('desc').textContent = r.ok ? '左右各能走，可以去重采数据' : '按下面的提示调整后再跑一次';
+
+  const head = $('vhead');
+  head.textContent = r.ok ? '✅ 通过' : '❌ 不通过';
+  head.className = 'vhead ' + (r.ok ? 'ok' : 'bad');
+  say(r.ok ? '摆位合格，可以去重新采集' : '摆位不合格，请按屏幕提示调整');
+
+  const okT = v => v !== null && v !== undefined && v >= 10;
+  const cells = [
+    ['静息角', fmt(r.idle_az,'°'), 'ok'],
+    ['静息抖动', fmt(r.idle_jitter,'°'), (r.idle_jitter<=12)?'ok':'bad'],
+    ['左行程', fmt(r.travel_left,'°'), okT(r.travel_left)?'ok':'bad'],
+    ['右行程', fmt(r.travel_right,'°'), okT(r.travel_right)?'ok':'bad'],
+  ];
+  $('vgrid').innerHTML = cells.map(([k,v,c]) =>
+    `<div class="k"><div class="n">${k}</div><div class="v ${c}">${v}</div></div>`).join('');
+
+  let list = '';
+  if(r.problems && r.problems.length){
+    list += '<div style="font-size:20px;font-weight:700;margin-bottom:6px">问题</div><ul>' +
+      r.problems.map(p=>`<li>${p}</li>`).join('') + '</ul>';
+  }
+  if(r.advice && r.advice.length){
+    list += '<div style="font-size:20px;font-weight:700;margin:18px 0 6px">怎么办</div><ul class="advice">' +
+      r.advice.map(a=>`<li>${a}</li>`).join('') + '</ul>';
+  }
+  if(!list) list = '<div style="font-size:20px">左右行程都达标，可以直接重采。</div>';
+  $('vlist').innerHTML = list;
+
+  let foot = `检出率 ${Math.round(r.det_rate*100)}% · 帧数 ${r.frames}`;
+  if(s.center_written !== null && s.center_written !== undefined)
+    foot += ` · 已写入 center.json = ${s.center_written}°`;
+  if(s.report) foot += `<br>报告：${s.report.split(/[\\/]/).pop()}`;
+  $('vfoot').innerHTML = foot;
+}
+
+async function loop(){
+  try{
+    const r = await fetch('/state', {cache:'no-store'});
+    const s = await r.json();
+    render(s);
+  }catch(e){
+    $('desc').textContent = '连接中断，检查向导是否还在运行';
+  }
+  setTimeout(loop, 250);
+}
+loop();
+</script>
+</body>
+</html>

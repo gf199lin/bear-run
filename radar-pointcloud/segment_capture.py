@@ -473,53 +473,74 @@ def capture_segment(args, dist, band, bin_path, labels_path, index, total):
 
     trim_f = int(round(args.trim / FP))
 
+    if args.interleave:
+        # 按次轮转：L,R,J,D,L,R,J,D…。整块采集会把「动作类型」和「时间先后」
+        # 绑在一起（11-25 的 jump 整块在前、duck 整块在后就是这样），
+        # 任何模型都能靠漂移蹭分，置换检验也排除不掉。交替才是一次性解决办法。
+        order = [(a, k) for k in range(1, args.reps + 1)
+                 for a in args.action_codes]
+    else:
+        order = [(a, k) for a in args.action_codes
+                 for k in range(1, args.reps + 1)]
+
     last_act = None
-    for act in args.action_codes:
+    for act, k in order:
         if args.auto and act != last_act:
-            # 人也看不到屏幕：换动作类别时先连响 3 声高音，再用语音说明本轮做什么，
+            # 人也看不到屏幕：换动作类别时先连响 3 声高音，再用语音说明本次做什么，
             # 否则他无法知道这一次该蹲还是该跳（这是旧协议在雷达前失效的直接原因）。
             for _ in range(3):
                 beep(kind='switch')
                 time.sleep(0.18)
-            speak('现在做 %d 次%s。听到长音就开始，保持住。'
-                  % (args.reps, ACTION_TEXT[act]))
+            if args.interleave:
+                speak('这次做%s。' % ACTION_TEXT[act])
+            else:
+                speak('现在做 %d 次%s。听到长音就开始，保持住。'
+                      % (args.reps, ACTION_TEXT[act]))
         last_act = act
-        for k in range(1, args.reps + 1):
-            print('  -- %s 第 %d/%d 次 --' % (ACTION_TEXT[act], k, args.reps))
-            if act in ('LEFT', 'RIGHT') and args.stride > 0:
-                cue(args.prep, '准备：回到最佳中线（左右两侧各留 ≥%.1f m 空间）、完全静止'
-                    % args.stride, countdown=True, tick=args.auto)
-            else:
-                cue(args.prep, '准备：回到最佳中线、完全静止', countdown=True,
-                    tick=args.auto)
-            print('    ' + '>' * 24)
-            if act in ('LEFT', 'RIGHT') and args.stride > 0:
-                act_txt = ('大跨步向【%s】横移，至少 %.1f 米，走到后停住别动'
-                           % ('左' if act == 'LEFT' else '右', args.stride))
-            else:
-                act_txt = '「%s」' % ACTION_TEXT[act]
-            f_beep, _ = cue(args.move, '现在开始%s！保持 %.1f 秒'
-                            % (act_txt, args.move), do_beep=True,
-                            debug=args.debug_frames)
-            print('    ' + '<' * 24)
-            f_stop, _ = cue(args.settle, '【停】回到最佳中线，完全静止',
-                            do_beep=True, kind='stop')
-            s = f_beep + trim_f              # 扣掉人的反应时间
-            if f_stop <= s:                  # 窗口内一帧都没来，别写出无效真值
-                print('    !! 本段帧太少（%d→%d），本次不给真值' % (f_beep, f_stop))
-                continue
-            note = 'cue 驱动；%s' % tag
-            if act in ('JUMP', 'DUCK'):
-                note += '；起跳/下蹲为候选动作'
-            if args.stride > 0 and act in ('LEFT', 'RIGHT'):
-                note += '；要求横移≥%.1f m' % args.stride
-            labels.append({
-                'file': os.path.basename(bin_path), 'action': act,
-                't_start': round(s * FP, 3), 'frame_start': s,
-                't_end': round(f_stop * FP, 3), 'frame_end': f_stop,
-                'duration': round((f_stop - s) * FP, 3),
-                'note': note,
-            })
+        print('  -- %s 第 %d/%d 次 --' % (ACTION_TEXT[act], k, args.reps))
+        if act in ('LEFT', 'RIGHT') and args.stride > 0:
+            cue(args.prep, '准备：回到最佳中线（左右两侧各留 ≥%.1f m 空间）、完全静止'
+                % args.stride, countdown=True, tick=args.auto)
+        else:
+            cue(args.prep, '准备：回到最佳中线、完全静止', countdown=True,
+                tick=args.auto)
+        print('    ' + '>' * 24)
+        if act in ('LEFT', 'RIGHT') and args.stride > 0:
+            act_txt = ('大跨步向【%s】横移，至少 %.1f 米，走到后停住别动'
+                       % ('左' if act == 'LEFT' else '右', args.stride))
+        elif act == 'JUMP':
+            act_txt = '连跳 3 次，动作放慢'
+        elif act == 'DUCK':
+            act_txt = '连续蹲 3 次，动作放慢'
+        else:
+            act_txt = '「%s」' % ACTION_TEXT[act]
+        if act in ('JUMP', 'DUCK'):
+            # 起跳/下蹲没有「保持 2.5 秒」这回事，改成在同一窗口内做完 3 次，
+            # 窗口长度不变，段级特征口径才和其它动作一致。
+            cue_txt = '现在开始%s！在 %.1f 秒内做完' % (act_txt, args.move)
+        else:
+            cue_txt = '现在开始%s！保持 %.1f 秒' % (act_txt, args.move)
+        f_beep, _ = cue(args.move, cue_txt, do_beep=True,
+                        debug=args.debug_frames)
+        print('    ' + '<' * 24)
+        f_stop, _ = cue(args.settle, '【停】回到最佳中线，完全静止',
+                        do_beep=True, kind='stop')
+        s = f_beep + trim_f              # 扣掉人的反应时间
+        if f_stop <= s:                  # 窗口内一帧都没来，别写出无效真值
+            print('    !! 本段帧太少（%d→%d），本次不给真值' % (f_beep, f_stop))
+            continue
+        note = 'cue 驱动；%s' % tag
+        if act in ('JUMP', 'DUCK'):
+            note += '；起跳/下蹲为候选动作'
+        if args.stride > 0 and act in ('LEFT', 'RIGHT'):
+            note += '；要求横移≥%.1f m' % args.stride
+        labels.append({
+            'file': os.path.basename(bin_path), 'action': act,
+            't_start': round(s * FP, 3), 'frame_start': s,
+            't_end': round(f_stop * FP, 3), 'frame_end': f_stop,
+            'duration': round((f_stop - s) * FP, 3),
+            'note': note,
+        })
 
     print('  -- 静息基线段（无真值：任何预测都计为误报） --')
     if args.auto:
@@ -601,6 +622,9 @@ def main(argv=None):
                     help='要采集的动作（left,right,duck,jump）。'
                          '跳/蹲当前只能给候选项，默认不含')
     ap.add_argument('--reps', type=int, default=5, help='每个动作重复次数')
+    ap.add_argument('--interleave', action='store_true',
+                    help='按次轮转动作（left,right,jump,duck,left,…）。默认每个动作'
+                         '整块做完；交替用于排除「块顺序 = 时间漂移」的混杂')
     ap.add_argument('--prep', type=float, default=3.0, help='每次动作前的准备秒数')
     ap.add_argument('--lead', type=float, default=0.0,
                     help='开场先录一段纯站定秒数（>0 时给自动选带攒帧 + 让静息基线'
