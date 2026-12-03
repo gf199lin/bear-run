@@ -24,6 +24,8 @@
 - **双雷达角色分配**记在 `.deepworks/tmp/dual-radar-assign.json`（**不进 Git**）：当前 `COM3 = lr`（水平）、`COM6 = ud`（竖直）。换机器或清 tmp 后必须重设，否则 ud 不会被启动、8767 一直空着（2026-11-19 踩过）。恢复方法见 `docs/贡献-20261124.md` §3。
 - 水平实时桥接用的是 `--band 0.5,1.9`（覆盖双 bin）。`radar_live_ws.py` **没有** `--auto-band` 参数；`--auto-band` 只存在于采集脚本 `segment_capture.py` 与 `radar_actions.py`。旧交接文档里「改成 --auto-band（lr 侧已有）」是错的，别照着做。
 - **左右移有两条判据，默认仍是规则**：`crit='xbase'`（默认）与 `crit='ml'`（2026-11-25 接入，`radar-pointcloud/models/lane_mlp.json`，12 维因果特征 + 16 隐单元）。上线口径实测（真跑 `analyze_file`，16 文件 224 段）：ML **158/224=70.5%**、延迟 1.295 s、误报 2.9/min；规则 **150/224=67.0%**、1.684 s、7.9/min。离线重放的 84%/89% 是**宽松口径**（无检出帧也能凑证据），不要单独引用。详见 `docs/贡献-20261125.md`。
+  - **2026-12-03 起桥接器两路并行**：`radar_live_ws.py` 默认同时跑 xbase 与 ml，ML 结果在 ws 帧 `raw.ml`；游戏里点右下角「判据」或按 **M** 热切（`CFG.RADAR.laneMode`，持久化到 localStorage），不重启、不断线。见 `docs/贡献-20261203.md`。
+- **采集：2026-12-03 起 `segment_capture.py` 支持 `--interleave`**（按次轮转 left/right/jump/duck）。整块采集把动作类型和时间先后绑死（11-25 的 jump 整块→duck 整块），置换检验排不掉漂移；跳蹲要翻案必须交替重采。`tools/bin_to_jd.py` 把 bin 还原成 `frames.npz`（z=(N,2,64,8)）喂 `tools/train_jumpduck_1t2r.py`，转换后要删 `.deepworks/tmp/jd_feat_cache.npz`。
 - ML 判据的坑：`--top-k 1` **必须**配 `--min-pts 1`，否则每帧裁成单点后失锁、检出率 0%；模型文件里的 `thr.on=0.60 / thr.off=0.35` 可用 `--ml-thr / --ml-release` 覆盖。
 
 ## 硬设计约束
@@ -67,6 +69,12 @@ outputs/       # 面向用户的产物（报告、图表、演示材料）
 - `tools/regress_drift.py` 被 `lane_eval.py` 等 5 个评估脚本 import，属产线依赖（2026-11-24 从 `.deepworks/tmp` 提升），不要挪回临时目录。
 - 既有文档：`docs/proposal-motion-game.md`（课程交付用项目提案，1–2 页，含分工与里程碑）、`docs/hardware-baseline.md`、`docs/research-motion-game.md`、`docs/PRD-motion-game-MVP.md`、`docs/TechDesign-motion-game-MVP.md`、`docs/jump-duck-verification-plan.md`、`docs/acceptance-test-table.md`、`docs/ai-decision-log.md`，以及雷达链路侧的 `docs/radar-uplink-protocol.md`、`docs/radar-control-and-actions.md`、`docs/capture-checklist.md`、`docs/radar-hardware-stop-plan.md`、`docs/progress-radar-pointcloud.md`。
 - **交接文档（就近读最新一份）**：`docs/贡献-20261124.md`（当前状态盘点 + 上机执行清单）、`docs/贡献-20261119.md`（波束朝向、跳蹲参数、COM6 角色排查）、`docs/handoff-20261117-dual-radar-tuning.md`、`docs/handoff-lr2-1022.md`（更早）。
+
+### 受保护备份（禁止删除）
+
+- `backup/v-1117-verified-20261203/` 与项目外 `D:\江沁钊\毫米波雷达-稳定版备份\v-1117-verified-20261203\` 是**同一份现场确认可用版**（2026-12-03 实测：跳/蹲较准、左右可用）。**禁止删除、禁止清理、禁止 `git clean` 波及**；`.gitignore` 已加 `backup/`，它不入库但必须留盘。
+- 该版运行实况：`COM3=lr / COM6=ud`、`lr_flip=true`（与 11/17 文档写的「翻转关闭」不同，以实况为准）；配置随备份存在 `.deepworks/tmp/dual-radar-assign.json`。
+- 版本来源：Git 标签 `v-1117-verified` / 提交 `76a40cf`，存档说明见 `docs/archive-1117-verified.md`。备份内有 `SHA256SUMS.txt` 和 `【禁止删除】*.txt`。
 
 ## 关键契约
 

@@ -44,3 +44,14 @@ radar-runner-1030/
 outputs/lane-eval/lat*.json
 outputs/lane-eval/scan-*.json
 outputs/lane-eval/smoke.json
+
+# ---------- 现场确认可用版的冗余备份（约 40MB，不入库、禁止删除） ----------
+# 2026-12-03 现场确认：跳/蹲较准、左右可用。备份说明见目录内【禁止删除】*.txt
+backup/
+
+# ---------- 开发用工作副本（从稳定版复制，改坏了随时删掉重拷） ----------
+work/
+
+# ---------- 稳定版单文件包（42MB 内嵌 zip；用 tools/make_v1117_bundle.py 重新生成） ----------
+outputs/v1117原版-双击运行.cmd
+outputs/_work/
